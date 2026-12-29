@@ -140,3 +140,29 @@ def update_conversation_title(conversation_id, title):
             """,
             (title, conversation_id)
         )
+
+
+def delete_conversation(conversation_id, user_id):
+    """
+    Delete a conversation owned by the given user.
+
+    Messages are deleted automatically through
+    ON DELETE CASCADE in the database schema.
+    """
+
+    conversation_id = UUID(str(conversation_id))
+    user_id = UUID(str(user_id))
+
+    with get_db_connection() as conn:
+
+        result = conn.execute(
+            """
+            DELETE FROM conversations
+            WHERE conversation_id = %s
+              AND user_id = %s
+            RETURNING conversation_id;
+            """,
+            (conversation_id, user_id)
+        ).fetchone()
+
+    return result is not None

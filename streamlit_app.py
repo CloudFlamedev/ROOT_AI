@@ -1,3 +1,4 @@
+import re
 import streamlit as st
 
 from langchain_core.messages import HumanMessage
@@ -10,7 +11,8 @@ from app.services.chat_service import (
     list_conversations,
     get_messages,
     save_message,
-    update_conversation_title
+    update_conversation_title,
+    delete_conversation
 )
 
 
@@ -35,9 +37,11 @@ def load_chatbot():
 
 
 try:
+
     pool, checkpointer, chatbot = load_chatbot()
 
 except Exception as error:
+
     st.error(f"Chatbot initialization failed: {error}")
     st.stop()
 
@@ -72,16 +76,43 @@ if "messages_by_conversation" not in st.session_state:
     st.session_state.messages_by_conversation = {}
 
 
+if "confirm_delete_chat_id" not in st.session_state:
+    st.session_state.confirm_delete_chat_id = None
+
+
 user_id = st.session_state.user_id
 
 
 # ==========================================
-# 4. CREATE FIRST CONVERSATION IF REQUIRED
+# 4. HELPER: GENERATE CONVERSATION TITLE
+# ==========================================
+
+def generate_chat_title(user_message, max_length=60):
+    """
+    Generate a short title from the first user message.
+
+    This does not call the LLM.
+    """
+
+    title = " ".join(user_message.strip().split())
+
+    # Use the first sentence when possible
+    title = re.split(r"(?<=[.!?])\s+", title, maxsplit=1)[0]
+
+    if len(title) > max_length:
+        title = title[:max_length - 3].rstrip() + "..."
+
+    return title if title else "New Chat"
+
+
+# ==========================================
+# 5. CREATE FIRST CONVERSATION IF REQUIRED
 # ==========================================
 
 if not st.session_state.conversations:
 
     try:
+
         new_id = create_conversation(user_id)
 
         st.session_state.conversations = list_conversations(user_id)
@@ -93,12 +124,13 @@ if not st.session_state.conversations:
         st.rerun()
 
     except Exception as error:
+
         st.error(f"Failed to create conversation: {error}")
         st.stop()
 
 
 # ==========================================
-# 5. SELECT ACTIVE CONVERSATION
+# 6. SELECT ACTIVE CONVERSATION
 # ==========================================
 
 conversation_ids = [
@@ -126,18 +158,20 @@ active_conversation = next(
 
 
 # ==========================================
-# 6. LOAD CONVERSATION MESSAGES
+# 7. LOAD CONVERSATION MESSAGES
 # ==========================================
 
 if active_id not in st.session_state.messages_by_conversation:
 
     try:
+
         st.session_state.messages_by_conversation[active_id] = (
             get_messages(active_id)
         )
 
     except Exception as error:
-        st.error(f"Failed to load chat messages: {error}")
+
+        st.error(f"Failed to load messages: {error}")
         st.stop()
 
 
@@ -145,7 +179,7 @@ messages = st.session_state.messages_by_conversation[active_id]
 
 
 # ==========================================
-# 7. LANGGRAPH STREAMING FUNCTION
+# 8. LANGGRAPH STREAMING FUNCTION
 # ==========================================
 
 def stream_graph_response(user_input, conversation_id):
@@ -156,7 +190,6 @@ def stream_graph_response(user_input, conversation_id):
         }
     }
 
-    # Stream response from LangGraph
     for part in chatbot.stream(
         {
             "messages": [
@@ -168,23 +201,21 @@ def stream_graph_response(user_input, conversation_id):
         version="v2"
     ):
 
-        # Process message events only
         if part["type"] != "messages":
             continue
 
         message_chunk, metadata = part["data"]
 
-        # Accept output from chatbot node only
+        # Process chatbot node output only
         if metadata.get("langgraph_node") != "chatbot":
             continue
 
         content = message_chunk.content
 
-        # Normal text response
         if isinstance(content, str) and content:
+
             yield content
 
-        # Handle block-based text responses
         elif isinstance(content, list):
 
             for block in content:
@@ -198,7 +229,7 @@ def stream_graph_response(user_input, conversation_id):
 
 
 # ==========================================
-# 8. SIDEBAR
+# 9. SIDEBAR
 # ==========================================
 
 with st.sidebar:
@@ -209,7 +240,10 @@ with st.sidebar:
 
     st.divider()
 
-    # New Chat button
+    # --------------------------------------
+    # NEW CHAT
+    # --------------------------------------
+
     if st.button(
         "➕ New Chat",
         use_container_width=True
@@ -225,17 +259,23 @@ with st.sidebar:
 
             st.session_state.messages_by_conversation[new_id] = []
 
+            st.session_state.confirm_delete_chat_id = None
+
             st.rerun()
 
         except Exception as error:
+
             st.error(f"Failed to create chat: {error}")
 
 
     st.divider()
 
+    # --------------------------------------
+    # CHAT HISTORY
+    # --------------------------------------
+
     st.subheader("Chat History")
 
-    # Display existing conversations
     for conversation in st.session_state.conversations:
 
         conversation_id = conversation["conversation_id"]
@@ -253,11 +293,170 @@ with st.sidebar:
 
             st.session_state.active_conversation_id = conversation_id
 
+            st.session_state.confirm_delete_chat_id = None
+
             st.rerun()
 
 
+    st.divider()
+
+    # --------------------------------------
+    # MANAGE ACTIVE CONVERSATION
+    # --------------------------------------
+
+    with st.expander("⚙️ Manage current chat"):
+
+        st.caption("Rename or delete this conversation.")
+
+        with st.form(key=f"rename_form_{active_id}"):
+
+            new_title = st.text_input(
+                "Chat title",
+                value=active_conversation["title"],
+                max_chars=60
+            )
+
+            rename_submitted = st.form_submit_button(
+                "Save title",
+                use_container_width=True
+            )
+
+
+        if rename_submitted:
+
+            if new_title.strip():
+
+                try:
+
+                    update_conversation_title(
+                        active_id,
+                        new_title
+                    )
+
+                    st.session_state.conversations = list_conversations(
+                        user_id
+                    )
+
+                    st.success("Chat title updated.")
+
+                    st.rerun()
+
+                except Exception as error:
+
+                    st.error(f"Failed to rename chat: {error}")
+
+            else:
+
+                st.warning("Please enter a valid title.")
+
+
+        st.divider()
+
+        if st.button(
+            "🗑️ Delete current chat",
+            use_container_width=True
+        ):
+
+            st.session_state.confirm_delete_chat_id = active_id
+
+            st.rerun()
+
+
+    # --------------------------------------
+    # DELETE CONFIRMATION
+    # --------------------------------------
+
+    if st.session_state.confirm_delete_chat_id == active_id:
+
+        st.warning(
+            "Are you sure? This will permanently delete "
+            "the conversation, messages and saved memory."
+        )
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+
+            if st.button(
+                "Yes, delete",
+                type="primary",
+                use_container_width=True
+            ):
+
+                try:
+
+                    # Delete LangGraph checkpoints first
+                    checkpointer.delete_thread(active_id)
+
+                    # Delete application conversation and messages
+                    deleted = delete_conversation(
+                        active_id,
+                        user_id
+                    )
+
+                    if not deleted:
+
+                        st.error(
+                            "Conversation was not found or is not owned by this user."
+                        )
+
+                    else:
+
+                        # Remove cached messages
+                        st.session_state.messages_by_conversation.pop(
+                            active_id,
+                            None
+                        )
+
+                        # Clear confirmation
+                        st.session_state.confirm_delete_chat_id = None
+
+                        # Reload chat history
+                        st.session_state.conversations = list_conversations(
+                            user_id
+                        )
+
+                        # Create a new chat if no conversations remain
+                        if not st.session_state.conversations:
+
+                            new_id = create_conversation(user_id)
+
+                            st.session_state.conversations = list_conversations(
+                                user_id
+                            )
+
+                            st.session_state.active_conversation_id = new_id
+
+                            st.session_state.messages_by_conversation[new_id] = []
+
+                        else:
+
+                            # Select the latest remaining chat
+                            st.session_state.active_conversation_id = (
+                                st.session_state.conversations[0]["conversation_id"]
+                            )
+
+                        st.rerun()
+
+                except Exception as error:
+
+                    st.error(f"Failed to delete conversation: {error}")
+
+
+        with col2:
+
+            if st.button(
+                "Cancel",
+                use_container_width=True
+            ):
+
+                st.session_state.confirm_delete_chat_id = None
+
+                st.rerun()
+
+
 # ==========================================
-# 9. MAIN CHAT INTERFACE
+# 10. MAIN CHAT INTERFACE
 # ==========================================
 
 st.title("Personal AI Chatbot")
@@ -270,7 +469,7 @@ st.divider()
 
 
 # ==========================================
-# 10. DISPLAY PREVIOUS MESSAGES
+# 11. DISPLAY PREVIOUS MESSAGES
 # ==========================================
 
 for message in messages:
@@ -281,11 +480,12 @@ for message in messages:
         continue
 
     with st.chat_message(role):
+
         st.markdown(message["content"])
 
 
 # ==========================================
-# 11. CHAT INPUT
+# 12. CHAT INPUT
 # ==========================================
 
 user_input = st.chat_input("Ask me anything...")
@@ -298,7 +498,7 @@ if user_input:
     if user_input:
 
         # ----------------------------------
-        # A. UPDATE LOCAL CHAT HISTORY
+        # A. DISPLAY USER MESSAGE
         # ----------------------------------
 
         user_message = {
@@ -308,19 +508,15 @@ if user_input:
 
         messages.append(user_message)
 
-
-        # ----------------------------------
-        # B. DISPLAY USER MESSAGE IMMEDIATELY
-        # ----------------------------------
-
         with st.chat_message("user"):
+
             st.markdown(user_input)
 
 
         try:
 
             # ----------------------------------
-            # C. SAVE USER MESSAGE TO NEON
+            # B. SAVE USER MESSAGE
             # ----------------------------------
 
             save_message(
@@ -331,12 +527,12 @@ if user_input:
 
 
             # ----------------------------------
-            # D. UPDATE CONVERSATION TITLE
+            # C. AUTOMATIC CHAT TITLE
             # ----------------------------------
 
             if active_conversation["title"] == "New Chat":
 
-                new_title = user_input[:60]
+                new_title = generate_chat_title(user_input)
 
                 update_conversation_title(
                     active_id,
@@ -345,23 +541,26 @@ if user_input:
 
                 active_conversation["title"] = new_title
 
+                for conversation in st.session_state.conversations:
+
+                    if conversation["conversation_id"] == active_id:
+
+                        conversation["title"] = new_title
+                        break
+
 
             # ----------------------------------
-            # E. GENERATE AI RESPONSE
+            # D. STREAM AI RESPONSE
             # ----------------------------------
 
             with st.chat_message("assistant"):
 
-                # Create ONE placeholder
                 response_placeholder = st.empty()
 
-                # Initial status
                 response_placeholder.markdown("⏳ Thinking...")
 
-                # Store complete response
                 full_response = ""
 
-                # Receive response chunks
                 for chunk in stream_graph_response(
                     user_input,
                     active_id
@@ -369,11 +568,10 @@ if user_input:
 
                     full_response += chunk
 
-                    # Update the SAME placeholder
+                    # Update the same placeholder
                     response_placeholder.markdown(full_response)
 
 
-                # Check empty response
                 if not full_response:
 
                     response_placeholder.warning(
@@ -382,12 +580,11 @@ if user_input:
 
 
             # ----------------------------------
-            # F. SAVE AI RESPONSE
+            # E. SAVE AI RESPONSE
             # ----------------------------------
 
             if full_response:
 
-                # Update local session history
                 assistant_message = {
                     "role": "assistant",
                     "content": full_response
@@ -395,8 +592,6 @@ if user_input:
 
                 messages.append(assistant_message)
 
-
-                # Save complete response to Neon
                 save_message(
                     active_id,
                     "assistant",
