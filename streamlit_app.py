@@ -1,4 +1,5 @@
 import re
+import time
 import streamlit as st
 
 from langchain_core.messages import HumanMessage
@@ -21,18 +22,32 @@ from app.services.chat_service import (
 # ==========================================
 
 st.set_page_config(
-    page_title="Personal AI Chatbot",
+    page_title="Root AI Chatbot",
     page_icon="🤖",
     layout="wide"
 )
 
 
 # ==========================================
-# 2. LOAD CHATBOT RESOURCES
+# 2. CHAT UI CONFIGURATION
+# ==========================================
+
+CHAT_HEIGHT = 480
+
+# Update the UI after collecting this many characters
+STREAM_UPDATE_CHARS = 160
+
+# Or update after this time interval
+STREAM_UPDATE_INTERVAL = 0.20
+
+
+# ==========================================
+# 3. LOAD CHATBOT RESOURCES
 # ==========================================
 
 @st.cache_resource
 def load_chatbot():
+
     return create_chatbot_resources()
 
 
@@ -47,15 +62,17 @@ except Exception as error:
 
 
 # ==========================================
-# 3. INITIALIZE SESSION STATE
+# 4. INITIALIZE SESSION STATE
 # ==========================================
 
 if "user_id" not in st.session_state:
 
     try:
+
         st.session_state.user_id = get_or_create_user()
 
     except Exception as error:
+
         st.error(f"Failed to load user: {error}")
         st.stop()
 
@@ -63,20 +80,24 @@ if "user_id" not in st.session_state:
 if "conversations" not in st.session_state:
 
     try:
+
         st.session_state.conversations = list_conversations(
             st.session_state.user_id
         )
 
     except Exception as error:
+
         st.error(f"Failed to load conversations: {error}")
         st.stop()
 
 
 if "messages_by_conversation" not in st.session_state:
+
     st.session_state.messages_by_conversation = {}
 
 
 if "confirm_delete_chat_id" not in st.session_state:
+
     st.session_state.confirm_delete_chat_id = None
 
 
@@ -84,29 +105,35 @@ user_id = st.session_state.user_id
 
 
 # ==========================================
-# 4. HELPER: GENERATE CONVERSATION TITLE
+# 5. GENERATE CONVERSATION TITLE
 # ==========================================
 
 def generate_chat_title(user_message, max_length=60):
-    """
-    Generate a short title from the first user message.
 
-    This does not call the LLM.
+    """
+    Generate a title using the first user message.
+
+    No LLM call is required.
     """
 
     title = " ".join(user_message.strip().split())
 
-    # Use the first sentence when possible
-    title = re.split(r"(?<=[.!?])\s+", title, maxsplit=1)[0]
+    # Get the first sentence
+    title = re.split(
+        r"(?<=[.!?])\s+",
+        title,
+        maxsplit=1
+    )[0]
 
     if len(title) > max_length:
+
         title = title[:max_length - 3].rstrip() + "..."
 
     return title if title else "New Chat"
 
 
 # ==========================================
-# 5. CREATE FIRST CONVERSATION IF REQUIRED
+# 6. CREATE FIRST CONVERSATION
 # ==========================================
 
 if not st.session_state.conversations:
@@ -130,7 +157,7 @@ if not st.session_state.conversations:
 
 
 # ==========================================
-# 6. SELECT ACTIVE CONVERSATION
+# 7. SELECT ACTIVE CONVERSATION
 # ==========================================
 
 conversation_ids = [
@@ -158,7 +185,7 @@ active_conversation = next(
 
 
 # ==========================================
-# 7. LOAD CONVERSATION MESSAGES
+# 8. LOAD CONVERSATION MESSAGES
 # ==========================================
 
 if active_id not in st.session_state.messages_by_conversation:
@@ -179,10 +206,14 @@ messages = st.session_state.messages_by_conversation[active_id]
 
 
 # ==========================================
-# 8. LANGGRAPH STREAMING FUNCTION
+# 9. LANGGRAPH STREAMING FUNCTION
 # ==========================================
 
 def stream_graph_response(user_input, conversation_id):
+
+    """
+    Stream response from LangGraph.
+    """
 
     config = {
         "configurable": {
@@ -191,13 +222,17 @@ def stream_graph_response(user_input, conversation_id):
     }
 
     for part in chatbot.stream(
+
         {
             "messages": [
                 HumanMessage(content=user_input)
             ]
         },
+
         config=config,
+
         stream_mode="messages",
+
         version="v2"
     ):
 
@@ -206,21 +241,26 @@ def stream_graph_response(user_input, conversation_id):
 
         message_chunk, metadata = part["data"]
 
-        # Process chatbot node output only
+        # Accept chatbot node output only
         if metadata.get("langgraph_node") != "chatbot":
             continue
 
         content = message_chunk.content
 
+        # Normal text response
         if isinstance(content, str) and content:
 
             yield content
 
+        # Block-based text response
         elif isinstance(content, list):
 
             for block in content:
 
-                if isinstance(block, dict) and block.get("type") == "text":
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "text"
+                ):
 
                     text_content = block.get("text", "")
 
@@ -229,16 +269,78 @@ def stream_graph_response(user_input, conversation_id):
 
 
 # ==========================================
-# 9. SIDEBAR
+# 10. BATCHED STREAMING RENDERING
+# ==========================================
+
+def stream_response_in_batches(
+    user_input,
+    conversation_id,
+    placeholder
+):
+
+    """
+    Collect small chunks before updating Markdown.
+
+    This reduces the number of UI updates.
+    """
+
+    response_chunks = []
+
+    pending_chars = 0
+
+    last_update = time.monotonic()
+
+    for chunk in stream_graph_response(
+        user_input,
+        conversation_id
+    ):
+
+        response_chunks.append(chunk)
+
+        pending_chars += len(chunk)
+
+        current_time = time.monotonic()
+
+        should_update = (
+            pending_chars >= STREAM_UPDATE_CHARS
+            or
+            current_time - last_update >= STREAM_UPDATE_INTERVAL
+        )
+
+        if should_update:
+
+            complete_text = "".join(response_chunks)
+
+            placeholder.markdown(complete_text)
+
+            pending_chars = 0
+
+            last_update = current_time
+
+
+    # Create final response
+    full_response = "".join(response_chunks)
+
+    # Display remaining text
+    if full_response:
+
+        placeholder.markdown(full_response)
+
+    return full_response
+
+
+# ==========================================
+# 11. SIDEBAR
 # ==========================================
 
 with st.sidebar:
 
-    st.title("🤖 Personal AI")
+    st.title("🤖 Root AI")
 
-    st.caption("Your personal AI assistant")
+    st.caption("Root AI personal assistant")
 
     st.divider()
+
 
     # --------------------------------------
     # NEW CHAT
@@ -253,7 +355,9 @@ with st.sidebar:
 
             new_id = create_conversation(user_id)
 
-            st.session_state.conversations = list_conversations(user_id)
+            st.session_state.conversations = list_conversations(
+                user_id
+            )
 
             st.session_state.active_conversation_id = new_id
 
@@ -270,6 +374,7 @@ with st.sidebar:
 
     st.divider()
 
+
     # --------------------------------------
     # CHAT HISTORY
     # --------------------------------------
@@ -283,6 +388,7 @@ with st.sidebar:
         title = conversation["title"]
 
         if conversation_id == active_id:
+
             title = f"▶ {title}"
 
         if st.button(
@@ -299,6 +405,7 @@ with st.sidebar:
 
 
     st.divider()
+
 
     # --------------------------------------
     # MANAGE ACTIVE CONVERSATION
@@ -352,6 +459,11 @@ with st.sidebar:
 
         st.divider()
 
+
+        # ----------------------------------
+        # DELETE CHAT BUTTON
+        # ----------------------------------
+
         if st.button(
             "🗑️ Delete current chat",
             use_container_width=True
@@ -375,6 +487,7 @@ with st.sidebar:
 
         col1, col2 = st.columns(2)
 
+
         with col1:
 
             if st.button(
@@ -385,10 +498,10 @@ with st.sidebar:
 
                 try:
 
-                    # Delete LangGraph checkpoints first
+                    # Delete LangGraph checkpoints
                     checkpointer.delete_thread(active_id)
 
-                    # Delete application conversation and messages
+                    # Delete application conversation
                     deleted = delete_conversation(
                         active_id,
                         user_id
@@ -397,7 +510,8 @@ with st.sidebar:
                     if not deleted:
 
                         st.error(
-                            "Conversation was not found or is not owned by this user."
+                            "Conversation was not found or "
+                            "is not owned by this user."
                         )
 
                     else:
@@ -408,15 +522,14 @@ with st.sidebar:
                             None
                         )
 
-                        # Clear confirmation
                         st.session_state.confirm_delete_chat_id = None
 
-                        # Reload chat history
+                        # Refresh conversation list
                         st.session_state.conversations = list_conversations(
                             user_id
                         )
 
-                        # Create a new chat if no conversations remain
+                        # Create a new chat if required
                         if not st.session_state.conversations:
 
                             new_id = create_conversation(user_id)
@@ -431,7 +544,6 @@ with st.sidebar:
 
                         else:
 
-                            # Select the latest remaining chat
                             st.session_state.active_conversation_id = (
                                 st.session_state.conversations[0]["conversation_id"]
                             )
@@ -456,10 +568,10 @@ with st.sidebar:
 
 
 # ==========================================
-# 10. MAIN CHAT INTERFACE
+# 12. MAIN CHAT INTERFACE
 # ==========================================
 
-st.title("Personal AI Chatbot")
+st.title("Root AI Chatbot")
 
 st.caption(
     "Powered by LangGraph, Groq and Neon PostgreSQL"
@@ -469,23 +581,34 @@ st.divider()
 
 
 # ==========================================
-# 11. DISPLAY PREVIOUS MESSAGES
+# 13. SCROLLABLE CHAT CONTAINER
 # ==========================================
 
-for message in messages:
+chat_container = st.container(
+    height=CHAT_HEIGHT,
+    key=f"chat_history_{active_id}"
+)
 
-    role = message["role"]
 
-    if role not in ["user", "assistant"]:
-        continue
+# Display previous messages
+with chat_container:
 
-    with st.chat_message(role):
+    for message in messages:
 
-        st.markdown(message["content"])
+        role = message["role"]
+
+        if role not in ["user", "assistant"]:
+            continue
+
+        with st.chat_message(role):
+
+            st.markdown(
+                message["content"]
+            )
 
 
 # ==========================================
-# 12. CHAT INPUT
+# 14. CHAT INPUT
 # ==========================================
 
 user_input = st.chat_input("Ask me anything...")
@@ -498,7 +621,7 @@ if user_input:
     if user_input:
 
         # ----------------------------------
-        # A. DISPLAY USER MESSAGE
+        # A. ADD USER MESSAGE TO SESSION
         # ----------------------------------
 
         user_message = {
@@ -508,15 +631,22 @@ if user_input:
 
         messages.append(user_message)
 
-        with st.chat_message("user"):
 
-            st.markdown(user_input)
+        # ----------------------------------
+        # B. DISPLAY USER MESSAGE IMMEDIATELY
+        # ----------------------------------
+
+        with chat_container:
+
+            with st.chat_message("user"):
+
+                st.markdown(user_input)
 
 
         try:
 
             # ----------------------------------
-            # B. SAVE USER MESSAGE
+            # C. SAVE USER MESSAGE TO NEON
             # ----------------------------------
 
             save_message(
@@ -527,7 +657,7 @@ if user_input:
 
 
             # ----------------------------------
-            # C. AUTOMATIC CHAT TITLE
+            # D. GENERATE AUTOMATIC CHAT TITLE
             # ----------------------------------
 
             if active_conversation["title"] == "New Chat":
@@ -541,46 +671,43 @@ if user_input:
 
                 active_conversation["title"] = new_title
 
+                # Update local sidebar list
                 for conversation in st.session_state.conversations:
 
                     if conversation["conversation_id"] == active_id:
 
                         conversation["title"] = new_title
+
                         break
 
 
             # ----------------------------------
-            # D. STREAM AI RESPONSE
+            # E. GENERATE STREAMING AI RESPONSE
             # ----------------------------------
 
-            with st.chat_message("assistant"):
+            with chat_container:
 
-                response_placeholder = st.empty()
+                with st.chat_message("assistant"):
 
-                response_placeholder.markdown("⏳ Thinking...")
+                    response_placeholder = st.empty()
 
-                full_response = ""
+                    response_placeholder.caption("⏳ Thinking...")
 
-                for chunk in stream_graph_response(
-                    user_input,
-                    active_id
-                ):
-
-                    full_response += chunk
-
-                    # Update the same placeholder
-                    response_placeholder.markdown(full_response)
-
-
-                if not full_response:
-
-                    response_placeholder.warning(
-                        "The model returned an empty response."
+                    full_response = stream_response_in_batches(
+                        user_input=user_input,
+                        conversation_id=active_id,
+                        placeholder=response_placeholder
                     )
 
+                    if not full_response:
+
+                        response_placeholder.warning(
+                            "The model returned an empty response."
+                        )
+
 
             # ----------------------------------
-            # E. SAVE AI RESPONSE
+            # F. SAVE AI RESPONSE
             # ----------------------------------
 
             if full_response:
@@ -590,8 +717,10 @@ if user_input:
                     "content": full_response
                 }
 
+                # Update local session history
                 messages.append(assistant_message)
 
+                # Save complete response in Neon
                 save_message(
                     active_id,
                     "assistant",
@@ -601,8 +730,10 @@ if user_input:
 
         except Exception as error:
 
-            with st.chat_message("assistant"):
+            with chat_container:
 
-                st.error(
-                    f"Failed to generate response: {error}"
-                )
+                with st.chat_message("assistant"):
+
+                    st.error(
+                        f"Failed to generate response: {error}"
+                    )
