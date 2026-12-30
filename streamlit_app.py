@@ -1,3 +1,4 @@
+import inspect
 import re
 import time
 import streamlit as st
@@ -5,735 +6,541 @@ import streamlit as st
 from langchain_core.messages import HumanMessage
 
 from app.memory.checkpointer import create_chatbot_resources
-
 from app.services.chat_service import (
     get_or_create_user,
     create_conversation,
     list_conversations,
-    get_messages,
+    get_messages_page,
     save_message,
     update_conversation_title,
-    delete_conversation
+    delete_conversation,
 )
 
 
-# ==========================================
-# 1. PAGE CONFIGURATION
-# ==========================================
+# ============================================================
+# 1. PAGE AND CHAT SETTINGS
+# ============================================================
 
 st.set_page_config(
     page_title="Root AI Chatbot",
     page_icon="🤖",
-    layout="wide"
+    layout="wide",
 )
 
-
-# ==========================================
-# 2. CHAT UI CONFIGURATION
-# ==========================================
-
 CHAT_HEIGHT = 480
-
-# Update the UI after collecting this many characters
-STREAM_UPDATE_CHARS = 160
-
-# Or update after this time interval
-STREAM_UPDATE_INTERVAL = 0.20
+MESSAGES_PER_PAGE = 8
+LONG_MESSAGE_PREVIEW_CHARS = 800
+STREAM_UPDATE_CHARS = 300
+STREAM_UPDATE_SECONDS = 0.25
 
 
-# ==========================================
-# 3. LOAD CHATBOT RESOURCES
-# ==========================================
+# ============================================================
+# 2. LOAD SHARED CHATBOT RESOURCES
+# ============================================================
 
 @st.cache_resource
-def load_chatbot():
-
+def load_chatbot_resources():
     return create_chatbot_resources()
 
 
 try:
-
-    pool, checkpointer, chatbot = load_chatbot()
-
-except Exception as error:
-
-    st.error(f"Chatbot initialization failed: {error}")
+    pool, checkpointer, chatbot = load_chatbot_resources()
+except Exception as exc:
+    st.error(f"Chatbot initialization failed: {exc}")
     st.stop()
 
 
-# ==========================================
-# 4. INITIALIZE SESSION STATE
-# ==========================================
+# ============================================================
+# 3. STREAMLIT SCROLL SUPPORT
+# ============================================================
+
+# The autoscroll parameter was added to st.container in Streamlit 1.56.0.
+# Fail with a clear message rather than showing a confusing TypeError.
+if "autoscroll" not in inspect.signature(st.container).parameters:
+    st.error(
+        "This chat UI needs Streamlit 1.56.0 or newer. "
+        "Upgrade it with: python -m pip install --upgrade 'streamlit>=1.56.0'"
+    )
+    st.stop()
+
+
+# ============================================================
+# 4. SESSION STATE
+# ============================================================
 
 if "user_id" not in st.session_state:
-
     try:
-
         st.session_state.user_id = get_or_create_user()
-
-    except Exception as error:
-
-        st.error(f"Failed to load user: {error}")
+    except Exception as exc:
+        st.error(f"Could not load the application user: {exc}")
         st.stop()
 
-
 if "conversations" not in st.session_state:
-
     try:
-
         st.session_state.conversations = list_conversations(
             st.session_state.user_id
         )
-
-    except Exception as error:
-
-        st.error(f"Failed to load conversations: {error}")
+    except Exception as exc:
+        st.error(f"Could not load conversations: {exc}")
         st.stop()
 
+if "active_conversation_id" not in st.session_state:
+    st.session_state.active_conversation_id = None
 
-if "messages_by_conversation" not in st.session_state:
+if "chat_pages" not in st.session_state:
+    # Store only the current page for each conversation.
+    st.session_state.chat_pages = {}
 
-    st.session_state.messages_by_conversation = {}
-
+if "expanded_message_ids" not in st.session_state:
+    st.session_state.expanded_message_ids = set()
 
 if "confirm_delete_chat_id" not in st.session_state:
-
     st.session_state.confirm_delete_chat_id = None
-
 
 user_id = st.session_state.user_id
 
 
-# ==========================================
-# 5. GENERATE CONVERSATION TITLE
-# ==========================================
+# ============================================================
+# 4. HELPERS
+# ============================================================
 
-def generate_chat_title(user_message, max_length=60):
-
-    """
-    Generate a title using the first user message.
-
-    No LLM call is required.
-    """
-
-    title = " ".join(user_message.strip().split())
-
-    # Get the first sentence
-    title = re.split(
-        r"(?<=[.!?])\s+",
-        title,
-        maxsplit=1
-    )[0]
+def make_chat_title(user_text, max_length=60):
+    """Create a short title from the first user message; no LLM call."""
+    title = " ".join(user_text.strip().split())
+    title = re.split(r"(?<=[.!?])\s+", title, maxsplit=1)[0]
 
     if len(title) > max_length:
+        title = title[: max_length - 3].rstrip() + "..."
 
-        title = title[:max_length - 3].rstrip() + "..."
-
-    return title if title else "New Chat"
-
-
-# ==========================================
-# 6. CREATE FIRST CONVERSATION
-# ==========================================
-
-if not st.session_state.conversations:
-
-    try:
-
-        new_id = create_conversation(user_id)
-
-        st.session_state.conversations = list_conversations(user_id)
-
-        st.session_state.active_conversation_id = new_id
-
-        st.session_state.messages_by_conversation[new_id] = []
-
-        st.rerun()
-
-    except Exception as error:
-
-        st.error(f"Failed to create conversation: {error}")
-        st.stop()
+    return title or "New Chat"
 
 
-# ==========================================
-# 7. SELECT ACTIVE CONVERSATION
-# ==========================================
+def load_latest_page(conversation_id):
+    """Load only the latest message page from PostgreSQL."""
+    page_messages, has_older, has_newer = get_messages_page(
+        conversation_id,
+        limit=MESSAGES_PER_PAGE,
+    )
 
-conversation_ids = [
-    conversation["conversation_id"]
-    for conversation in st.session_state.conversations
-]
-
-
-if (
-    "active_conversation_id" not in st.session_state
-    or st.session_state.active_conversation_id not in conversation_ids
-):
-
-    st.session_state.active_conversation_id = conversation_ids[0]
-
-
-active_id = st.session_state.active_conversation_id
-
-
-active_conversation = next(
-    conversation
-    for conversation in st.session_state.conversations
-    if conversation["conversation_id"] == active_id
-)
-
-
-# ==========================================
-# 8. LOAD CONVERSATION MESSAGES
-# ==========================================
-
-if active_id not in st.session_state.messages_by_conversation:
-
-    try:
-
-        st.session_state.messages_by_conversation[active_id] = (
-            get_messages(active_id)
-        )
-
-    except Exception as error:
-
-        st.error(f"Failed to load messages: {error}")
-        st.stop()
-
-
-messages = st.session_state.messages_by_conversation[active_id]
-
-
-# ==========================================
-# 9. LANGGRAPH STREAMING FUNCTION
-# ==========================================
-
-def stream_graph_response(user_input, conversation_id):
-
-    """
-    Stream response from LangGraph.
-    """
-
-    config = {
-        "configurable": {
-            "thread_id": conversation_id
-        }
+    page = {
+        "messages": page_messages,
+        "has_older": has_older,
+        "has_newer": has_newer,
     }
+    st.session_state.chat_pages[conversation_id] = page
+    return page
+
+
+def render_saved_message(message, conversation_id):
+    """Render one saved message with a unique key for every action."""
+    role = message["role"]
+    if role not in ("user", "assistant"):
+        return
+
+    content = message.get("content") or ""
+    message_id = str(message["message_id"])
+    is_long = len(content) > LONG_MESSAGE_PREVIEW_CHARS
+    is_expanded = message_id in st.session_state.expanded_message_ids
+
+    with st.chat_message(role):
+        if not is_long or is_expanded:
+            st.markdown(content)
+
+            if is_long:
+                if st.button(
+                    "Show less",
+                    key=f"collapse_message_{conversation_id}_{message_id}",
+                ):
+                    st.session_state.expanded_message_ids.discard(message_id)
+                    st.rerun()
+        else:
+            preview = content[:LONG_MESSAGE_PREVIEW_CHARS].rstrip()
+            st.markdown(preview + "\n\n…")
+
+            if st.button(
+                f"Show full message ({len(content):,} characters)",
+                key=f"expand_message_{conversation_id}_{message_id}",
+            ):
+                st.session_state.expanded_message_ids.add(message_id)
+                st.rerun()
+
+
+def stream_graph_response(user_text, conversation_id):
+    """Yield text chunks emitted by the LangGraph chatbot node."""
+    config = {"configurable": {"thread_id": conversation_id}}
 
     for part in chatbot.stream(
-
-        {
-            "messages": [
-                HumanMessage(content=user_input)
-            ]
-        },
-
+        {"messages": [HumanMessage(content=user_text)]},
         config=config,
-
         stream_mode="messages",
-
-        version="v2"
+        version="v2",
     ):
-
-        if part["type"] != "messages":
+        if part.get("type") != "messages":
             continue
 
         message_chunk, metadata = part["data"]
-
-        # Accept chatbot node output only
         if metadata.get("langgraph_node") != "chatbot":
             continue
 
         content = message_chunk.content
 
-        # Normal text response
         if isinstance(content, str) and content:
-
             yield content
-
-        # Block-based text response
         elif isinstance(content, list):
-
             for block in content:
-
-                if (
-                    isinstance(block, dict)
-                    and block.get("type") == "text"
-                ):
-
-                    text_content = block.get("text", "")
-
-                    if text_content:
-                        yield text_content
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = block.get("text", "")
+                    if text:
+                        yield text
 
 
-# ==========================================
-# 10. BATCHED STREAMING RENDERING
-# ==========================================
-
-def stream_response_in_batches(
-    user_input,
-    conversation_id,
-    placeholder
-):
-
-    """
-    Collect small chunks before updating Markdown.
-
-    This reduces the number of UI updates.
-    """
-
-    response_chunks = []
-
+def stream_response_in_batches(user_text, conversation_id, placeholder):
+    """Update the UI in batches instead of once for every token."""
+    chunks = []
     pending_chars = 0
-
     last_update = time.monotonic()
 
-    for chunk in stream_graph_response(
-        user_input,
-        conversation_id
-    ):
-
-        response_chunks.append(chunk)
-
+    for chunk in stream_graph_response(user_text, conversation_id):
+        chunks.append(chunk)
         pending_chars += len(chunk)
 
-        current_time = time.monotonic()
-
+        now = time.monotonic()
         should_update = (
             pending_chars >= STREAM_UPDATE_CHARS
-            or
-            current_time - last_update >= STREAM_UPDATE_INTERVAL
+            or now - last_update >= STREAM_UPDATE_SECONDS
         )
 
         if should_update:
-
-            complete_text = "".join(response_chunks)
-
-            placeholder.markdown(complete_text)
-
+            placeholder.markdown("".join(chunks))
             pending_chars = 0
+            last_update = now
 
-            last_update = current_time
+    answer = "".join(chunks)
+    if answer:
+        placeholder.markdown(answer)
 
-
-    # Create final response
-    full_response = "".join(response_chunks)
-
-    # Display remaining text
-    if full_response:
-
-        placeholder.markdown(full_response)
-
-    return full_response
+    return answer
 
 
-# ==========================================
-# 11. SIDEBAR
-# ==========================================
+def refresh_conversation_list():
+    st.session_state.conversations = list_conversations(user_id)
+
+
+# ============================================================
+# 5. ENSURE AT LEAST ONE CONVERSATION EXISTS
+# ============================================================
+
+if not st.session_state.conversations:
+    try:
+        new_id = create_conversation(user_id)
+        refresh_conversation_list()
+        st.session_state.active_conversation_id = new_id
+        load_latest_page(new_id)
+        st.rerun()
+    except Exception as exc:
+        st.error(f"Could not create the first conversation: {exc}")
+        st.stop()
+
+conversation_ids = [
+    item["conversation_id"] for item in st.session_state.conversations
+]
+
+if st.session_state.active_conversation_id not in conversation_ids:
+    st.session_state.active_conversation_id = conversation_ids[0]
+
+active_id = st.session_state.active_conversation_id
+active_conversation = next(
+    item for item in st.session_state.conversations
+    if item["conversation_id"] == active_id
+)
+
+if active_id not in st.session_state.chat_pages:
+    load_latest_page(active_id)
+
+
+# ============================================================
+# 6. SIDEBAR
+# ============================================================
 
 with st.sidebar:
-
     st.title("🤖 Root AI")
-
-    st.caption("Root AI personal assistant")
-
+    st.caption("Your personal AI assistant")
     st.divider()
 
-
-    # --------------------------------------
-    # NEW CHAT
-    # --------------------------------------
-
-    if st.button(
-        "➕ New Chat",
-        use_container_width=True
-    ):
-
+    if st.button("➕ New Chat", key="create_new_chat", use_container_width=True):
         try:
-
             new_id = create_conversation(user_id)
-
-            st.session_state.conversations = list_conversations(
-                user_id
-            )
-
+            refresh_conversation_list()
             st.session_state.active_conversation_id = new_id
-
-            st.session_state.messages_by_conversation[new_id] = []
-
+            st.session_state.chat_pages.pop(new_id, None)
+            load_latest_page(new_id)
             st.session_state.confirm_delete_chat_id = None
-
             st.rerun()
-
-        except Exception as error:
-
-            st.error(f"Failed to create chat: {error}")
-
+        except Exception as exc:
+            st.error(f"Could not create a chat: {exc}")
 
     st.divider()
-
-
-    # --------------------------------------
-    # CHAT HISTORY
-    # --------------------------------------
-
     st.subheader("Chat History")
 
     for conversation in st.session_state.conversations:
-
         conversation_id = conversation["conversation_id"]
-
-        title = conversation["title"]
-
-        if conversation_id == active_id:
-
-            title = f"▶ {title}"
+        title = conversation["title"] or "New Chat"
+        button_label = f"▶ {title}" if conversation_id == active_id else title
 
         if st.button(
-            title,
-            key=f"chat_{conversation_id}",
-            use_container_width=True
+            button_label,
+            key=f"conversation_{conversation_id}",
+            use_container_width=True,
         ):
-
             st.session_state.active_conversation_id = conversation_id
-
             st.session_state.confirm_delete_chat_id = None
-
+            if conversation_id not in st.session_state.chat_pages:
+                load_latest_page(conversation_id)
             st.rerun()
-
 
     st.divider()
+    # No st.expander is used here. This also avoids expander identity
+    # collisions in Streamlit when the chat area is updated.
+    st.subheader("Manage current chat")
 
-
-    # --------------------------------------
-    # MANAGE ACTIVE CONVERSATION
-    # --------------------------------------
-
-    with st.expander("⚙️ Manage current chat"):
-
-        st.caption("Rename or delete this conversation.")
-
-        with st.form(key=f"rename_form_{active_id}"):
-
-            new_title = st.text_input(
-                "Chat title",
-                value=active_conversation["title"],
-                max_chars=60
-            )
-
-            rename_submitted = st.form_submit_button(
-                "Save title",
-                use_container_width=True
-            )
-
-
-        if rename_submitted:
-
-            if new_title.strip():
-
-                try:
-
-                    update_conversation_title(
-                        active_id,
-                        new_title
-                    )
-
-                    st.session_state.conversations = list_conversations(
-                        user_id
-                    )
-
-                    st.success("Chat title updated.")
-
-                    st.rerun()
-
-                except Exception as error:
-
-                    st.error(f"Failed to rename chat: {error}")
-
-            else:
-
-                st.warning("Please enter a valid title.")
-
-
-        st.divider()
-
-
-        # ----------------------------------
-        # DELETE CHAT BUTTON
-        # ----------------------------------
-
-        if st.button(
-            "🗑️ Delete current chat",
-            use_container_width=True
-        ):
-
-            st.session_state.confirm_delete_chat_id = active_id
-
-            st.rerun()
-
-
-    # --------------------------------------
-    # DELETE CONFIRMATION
-    # --------------------------------------
-
-    if st.session_state.confirm_delete_chat_id == active_id:
-
-        st.warning(
-            "Are you sure? This will permanently delete "
-            "the conversation, messages and saved memory."
+    with st.form(key=f"rename_form_{active_id}"):
+        title_input = st.text_input(
+            "Chat title",
+            value=active_conversation["title"] or "New Chat",
+            max_chars=60,
+        )
+        rename_clicked = st.form_submit_button(
+            "Save title",
+            use_container_width=True,
         )
 
-        col1, col2 = st.columns(2)
+    if rename_clicked:
+        if not title_input.strip():
+            st.warning("Enter a title first.")
+        else:
+            try:
+                update_conversation_title(active_id, title_input)
+                refresh_conversation_list()
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not rename the conversation: {exc}")
 
+    if st.button(
+        "🗑️ Delete current chat",
+        key=f"delete_chat_{active_id}",
+        use_container_width=True,
+    ):
+        st.session_state.confirm_delete_chat_id = active_id
+        st.rerun()
 
-        with col1:
+    if st.session_state.confirm_delete_chat_id == active_id:
+        st.warning(
+            "This permanently deletes the conversation, its messages, "
+            "and its LangGraph checkpoints."
+        )
+        delete_col, cancel_col = st.columns(2)
 
+        with delete_col:
             if st.button(
                 "Yes, delete",
+                key=f"confirm_delete_{active_id}",
                 type="primary",
-                use_container_width=True
+                use_container_width=True,
             ):
-
                 try:
-
-                    # Delete LangGraph checkpoints
+                    # Delete the graph state and the application transcript.
                     checkpointer.delete_thread(active_id)
-
-                    # Delete application conversation
-                    deleted = delete_conversation(
-                        active_id,
-                        user_id
-                    )
+                    deleted = delete_conversation(active_id, user_id)
 
                     if not deleted:
-
-                        st.error(
-                            "Conversation was not found or "
-                            "is not owned by this user."
-                        )
-
+                        st.error("Conversation not found or not owned by this user.")
                     else:
-
-                        # Remove cached messages
-                        st.session_state.messages_by_conversation.pop(
-                            active_id,
-                            None
-                        )
-
+                        st.session_state.chat_pages.pop(active_id, None)
                         st.session_state.confirm_delete_chat_id = None
+                        refresh_conversation_list()
 
-                        # Refresh conversation list
-                        st.session_state.conversations = list_conversations(
-                            user_id
-                        )
-
-                        # Create a new chat if required
                         if not st.session_state.conversations:
-
                             new_id = create_conversation(user_id)
-
-                            st.session_state.conversations = list_conversations(
-                                user_id
-                            )
-
+                            refresh_conversation_list()
                             st.session_state.active_conversation_id = new_id
-
-                            st.session_state.messages_by_conversation[new_id] = []
-
+                            load_latest_page(new_id)
                         else:
-
-                            st.session_state.active_conversation_id = (
-                                st.session_state.conversations[0]["conversation_id"]
-                            )
+                            new_active_id = st.session_state.conversations[0][
+                                "conversation_id"
+                            ]
+                            st.session_state.active_conversation_id = new_active_id
+                            if new_active_id not in st.session_state.chat_pages:
+                                load_latest_page(new_active_id)
 
                         st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not delete the conversation: {exc}")
 
-                except Exception as error:
-
-                    st.error(f"Failed to delete conversation: {error}")
-
-
-        with col2:
-
+        with cancel_col:
             if st.button(
                 "Cancel",
-                use_container_width=True
+                key=f"cancel_delete_{active_id}",
+                use_container_width=True,
             ):
-
                 st.session_state.confirm_delete_chat_id = None
-
                 st.rerun()
 
 
-# ==========================================
-# 12. MAIN CHAT INTERFACE
-# ==========================================
+# ============================================================
+# 7. HANDLE NEW USER INPUT BEFORE RENDERING THE CHAT PAGE
+# ============================================================
 
 st.title("Root AI Chatbot")
-
-st.caption(
-    "Powered by LangGraph, Groq and Neon PostgreSQL"
-)
-
+st.caption("Powered by LangGraph, Groq and Neon PostgreSQL")
 st.divider()
 
-
-# ==========================================
-# 13. SCROLLABLE CHAT CONTAINER
-# ==========================================
-
-chat_container = st.container(
-    height=CHAT_HEIGHT,
-    key=f"chat_history_{active_id}"
-)
-
-
-# Display previous messages
-with chat_container:
-
-    for message in messages:
-
-        role = message["role"]
-
-        if role not in ["user", "assistant"]:
-            continue
-
-        with st.chat_message(role):
-
-            st.markdown(
-                message["content"]
-            )
-
-
-# ==========================================
-# 14. CHAT INPUT
-# ==========================================
-
+# Read input before rendering the message page. This is important:
+# each saved message is rendered only once in this Streamlit run.
 user_input = st.chat_input("Ask me anything...")
 
-
-if user_input:
-
+if user_input and user_input.strip():
     user_input = user_input.strip()
 
-    if user_input:
+    try:
+        # Save the user message first.
+        save_message(active_id, "user", user_input)
 
-        # ----------------------------------
-        # A. ADD USER MESSAGE TO SESSION
-        # ----------------------------------
-
-        user_message = {
-            "role": "user",
-            "content": user_input
-        }
-
-        messages.append(user_message)
-
-
-        # ----------------------------------
-        # B. DISPLAY USER MESSAGE IMMEDIATELY
-        # ----------------------------------
-
-        with chat_container:
-
-            with st.chat_message("user"):
-
-                st.markdown(user_input)
-
-
-        try:
-
-            # ----------------------------------
-            # C. SAVE USER MESSAGE TO NEON
-            # ----------------------------------
-
-            save_message(
-                active_id,
-                "user",
-                user_input
+        # Automatically title a new conversation.
+        if active_conversation["title"] == "New Chat":
+            new_title = make_chat_title(user_input)
+            update_conversation_title(active_id, new_title)
+            refresh_conversation_list()
+            active_conversation = next(
+                item for item in st.session_state.conversations
+                if item["conversation_id"] == active_id
             )
 
+        # Load the newest page, which now includes the user's new message.
+        load_latest_page(active_id)
 
-            # ----------------------------------
-            # D. GENERATE AUTOMATIC CHAT TITLE
-            # ----------------------------------
+    except Exception as exc:
+        st.error(f"Could not save your message: {exc}")
+        user_input = None
 
-            if active_conversation["title"] == "New Chat":
 
-                new_title = generate_chat_title(user_input)
+# Use the page currently stored in session state.
+current_page = st.session_state.chat_pages[active_id]
+page_messages = current_page["messages"]
 
-                update_conversation_title(
+
+# ============================================================
+# 8. PAGINATION CONTROLS
+# ============================================================
+
+older_col, page_info_col, newer_col = st.columns([1, 2, 1])
+
+with older_col:
+    if current_page["has_older"] and page_messages:
+        first_message = page_messages[0]
+        if st.button(
+            "← Older messages",
+            key=f"older_{active_id}_{first_message['message_id']}",
+            use_container_width=True,
+        ):
+            older_messages, has_older, has_newer = get_messages_page(
+                active_id,
+                limit=MESSAGES_PER_PAGE,
+                before=(
+                    first_message["created_at"],
+                    first_message["message_id"],
+                ),
+            )
+            st.session_state.chat_pages[active_id] = {
+                "messages": older_messages,
+                "has_older": has_older,
+                "has_newer": has_newer,
+            }
+            st.rerun()
+
+with page_info_col:
+    st.caption(
+        f"Showing {len(page_messages)} messages at a time. "
+        "Use Older/Newer to browse the conversation."
+    )
+
+with newer_col:
+    if current_page["has_newer"] and page_messages:
+        last_message = page_messages[-1]
+        if st.button(
+            "Newer messages →",
+            key=f"newer_{active_id}_{last_message['message_id']}",
+            use_container_width=True,
+        ):
+            newer_messages, has_older, has_newer = get_messages_page(
+                active_id,
+                limit=MESSAGES_PER_PAGE,
+                after=(
+                    last_message["created_at"],
+                    last_message["message_id"],
+                ),
+            )
+            st.session_state.chat_pages[active_id] = {
+                "messages": newer_messages,
+                "has_older": has_older,
+                "has_newer": has_newer,
+            }
+            st.rerun()
+
+
+# ============================================================
+# 9. RENDER THE CHAT PAGE ONCE
+# ============================================================
+
+# autoscroll=False stops Streamlit from forcing the scroll position to the
+# bottom when chat elements are added. The user can scroll through the page
+# without the container fighting their scroll position.
+with st.container(
+    height=CHAT_HEIGHT,
+    border=True,
+    key=f"chat_window_{active_id}",
+    autoscroll=False,
+):
+    if not page_messages:
+        st.info("This is a new conversation. Send a message to begin.")
+    else:
+        for message in page_messages:
+            render_saved_message(message, active_id)
+
+    # If a message was submitted, stream the response after rendering the
+    # latest page. Do not render the saved page a second time in this run.
+    if user_input:
+        with st.chat_message("assistant"):
+            response_placeholder = st.empty()
+            response_placeholder.caption("⏳ Thinking...")
+
+            try:
+                answer = stream_response_in_batches(
+                    user_input,
                     active_id,
-                    new_title
+                    response_placeholder,
                 )
 
-                active_conversation["title"] = new_title
+                if answer:
+                    saved = save_message(active_id, "assistant", answer)
+                    assistant_item = {
+                        "message_id": saved["message_id"],
+                        "role": "assistant",
+                        "content": answer,
+                        "created_at": saved["created_at"],
+                    }
 
-                # Update local sidebar list
-                for conversation in st.session_state.conversations:
-
-                    if conversation["conversation_id"] == active_id:
-
-                        conversation["title"] = new_title
-
-                        break
-
-
-            # ----------------------------------
-            # E. GENERATE STREAMING AI RESPONSE
-            # ----------------------------------
-
-            with chat_container:
-
-                with st.chat_message("assistant"):
-
-                    response_placeholder = st.empty()
-
-                    response_placeholder.caption("⏳ Thinking...")
-
-                    full_response = stream_response_in_batches(
-                        user_input=user_input,
-                        conversation_id=active_id,
-                        placeholder=response_placeholder
+                    # Keep only the latest page in session state.
+                    updated_page = st.session_state.chat_pages[active_id]
+                    updated_page["messages"].append(assistant_item)
+                    if len(updated_page["messages"]) > MESSAGES_PER_PAGE:
+                        updated_page["messages"].pop(0)
+                        updated_page["has_older"] = True
+                else:
+                    response_placeholder.warning(
+                        "The model returned an empty response."
                     )
 
-                    if not full_response:
-
-                        response_placeholder.warning(
-                            "The model returned an empty response."
-                        )
-
-
-            # ----------------------------------
-            # F. SAVE AI RESPONSE
-            # ----------------------------------
-
-            if full_response:
-
-                assistant_message = {
-                    "role": "assistant",
-                    "content": full_response
-                }
-
-                # Update local session history
-                messages.append(assistant_message)
-
-                # Save complete response in Neon
-                save_message(
-                    active_id,
-                    "assistant",
-                    full_response
+            except Exception as exc:
+                response_placeholder.error(
+                    f"Message processing failed: {exc}"
                 )
-
-
-        except Exception as error:
-
-            with chat_container:
-
-                with st.chat_message("assistant"):
-
-                    st.error(
-                        f"Failed to generate response: {error}"
-                    )

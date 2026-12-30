@@ -10,10 +10,12 @@ DEFAULT_USER_EMAIL = os.getenv(
 )
 
 
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 50
+
+
 def get_or_create_user():
-
     with get_db_connection() as conn:
-
         result = conn.execute(
             """
             INSERT INTO users (email)
@@ -29,9 +31,7 @@ def get_or_create_user():
 
 
 def create_conversation(user_id):
-
     with get_db_connection() as conn:
-
         result = conn.execute(
             """
             INSERT INTO conversations (user_id)
@@ -45,9 +45,7 @@ def create_conversation(user_id):
 
 
 def list_conversations(user_id):
-
     with get_db_connection() as conn:
-
         rows = conn.execute(
             """
             SELECT conversation_id, title, updated_at
@@ -69,11 +67,10 @@ def list_conversations(user_id):
 
 
 def get_messages(conversation_id):
-
+    """Return the complete transcript (kept for backward compatibility)."""
     conversation_id = UUID(str(conversation_id))
 
     with get_db_connection() as conn:
-
         rows = conn.execute(
             """
             SELECT role, content
@@ -85,31 +82,126 @@ def get_messages(conversation_id):
         ).fetchall()
 
     return [
-        {
-            "role": row[0],
-            "content": row[1]
-        }
+        {"role": row[0], "content": row[1]}
         for row in rows
     ]
 
 
-def save_message(conversation_id, role, content):
+def get_messages_page(
+    conversation_id,
+    limit=DEFAULT_PAGE_SIZE,
+    before=None,
+    after=None
+):
+    """Fetch one message page using a stable (created_at, message_id) cursor.
 
+    - No cursor: fetch the newest page.
+    - before=(created_at, message_id): fetch the page before that message.
+    - after=(created_at, message_id): fetch the page after that message.
+
+    Returned messages are always in chronological order.
+    """
+    if before is not None and after is not None:
+        raise ValueError("Use either 'before' or 'after', not both.")
+
+    conversation_id = UUID(str(conversation_id))
+    limit = max(1, min(int(limit), MAX_PAGE_SIZE))
+
+    base_select = """
+        SELECT message_id, role, content, created_at
+        FROM messages
+        WHERE conversation_id = %s
+    """
+
+    with get_db_connection() as conn:
+        if before is not None:
+            before_created_at, before_message_id = before
+            rows = conn.execute(
+                base_select + """
+                  AND (created_at, message_id) < (%s, %s)
+                ORDER BY created_at DESC, message_id DESC
+                LIMIT %s;
+                """,
+                (
+                    conversation_id,
+                    before_created_at,
+                    UUID(str(before_message_id)),
+                    limit + 1
+                )
+            ).fetchall()
+
+            has_more_older = len(rows) > limit
+            rows = rows[:limit]
+            rows.reverse()
+            has_older = has_more_older
+            has_newer = bool(rows)
+
+        elif after is not None:
+            after_created_at, after_message_id = after
+            rows = conn.execute(
+                base_select + """
+                  AND (created_at, message_id) > (%s, %s)
+                ORDER BY created_at ASC, message_id ASC
+                LIMIT %s;
+                """,
+                (
+                    conversation_id,
+                    after_created_at,
+                    UUID(str(after_message_id)),
+                    limit + 1
+                )
+            ).fetchall()
+
+            has_more_newer = len(rows) > limit
+            rows = rows[:limit]
+            has_older = bool(rows)
+            has_newer = has_more_newer
+
+        else:
+            rows = conn.execute(
+                base_select + """
+                ORDER BY created_at DESC, message_id DESC
+                LIMIT %s;
+                """,
+                (conversation_id, limit + 1)
+            ).fetchall()
+
+            has_more_older = len(rows) > limit
+            rows = rows[:limit]
+            rows.reverse()
+            has_older = has_more_older
+            has_newer = False
+
+    messages = [
+        {
+            "message_id": str(row[0]),
+            "role": row[1],
+            "content": row[2],
+            "created_at": row[3]
+        }
+        for row in rows
+    ]
+
+    return messages, has_older, has_newer
+
+
+def save_message(conversation_id, role, content):
+    """Save a message and return its database ID and timestamp."""
     conversation_id = UUID(str(conversation_id))
 
     with get_db_connection() as conn:
-
-        conn.execute(
+        result = conn.execute(
             """
             INSERT INTO messages (
                 conversation_id,
                 role,
                 content
             )
-            VALUES (%s, %s, %s);
+            VALUES (%s, %s, %s)
+            RETURNING message_id, created_at;
             """,
             (conversation_id, role, content)
-        )
+        ).fetchone()
 
         conn.execute(
             """
@@ -120,18 +212,20 @@ def save_message(conversation_id, role, content):
             (conversation_id,)
         )
 
+    return {
+        "message_id": str(result[0]),
+        "created_at": result[1]
+    }
+
 
 def update_conversation_title(conversation_id, title):
-
     conversation_id = UUID(str(conversation_id))
-
     title = title.strip()[:60]
 
     if not title:
         return
 
     with get_db_connection() as conn:
-
         conn.execute(
             """
             UPDATE conversations
@@ -143,18 +237,11 @@ def update_conversation_title(conversation_id, title):
 
 
 def delete_conversation(conversation_id, user_id):
-    """
-    Delete a conversation owned by the given user.
-
-    Messages are deleted automatically through
-    ON DELETE CASCADE in the database schema.
-    """
-
+    """Delete a conversation owned by this user; messages cascade in SQL."""
     conversation_id = UUID(str(conversation_id))
     user_id = UUID(str(user_id))
 
     with get_db_connection() as conn:
-
         result = conn.execute(
             """
             DELETE FROM conversations
