@@ -26,10 +26,19 @@ def get_connection_pool():
 
         _pool = ConnectionPool(
             conninfo=DATABASE_URL,
-            min_size=1,
+            min_size=0,
             max_size=5,
-            timeout=10,
-            open=True
+            timeout=15,
+            max_idle=60,
+            max_lifetime=300,
+            check=ConnectionPool.check_connection,
+            kwargs={
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 3,
+            },
+            open=True,
         )
 
     return _pool

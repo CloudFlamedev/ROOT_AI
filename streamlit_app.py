@@ -3,8 +3,10 @@ import re
 import time
 import streamlit as st
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.errors import GraphRecursionError
 
+from app.graph import DEFAULT_RECURSION_LIMIT
 from app.memory.checkpointer import create_chatbot_resources
 from app.services.chat_service import (
     get_or_create_user,
@@ -166,32 +168,76 @@ def render_saved_message(message, conversation_id):
 
 
 def stream_graph_response(user_text, conversation_id):
-    """Yield text chunks emitted by the LangGraph chatbot node."""
-    config = {"configurable": {"thread_id": conversation_id}}
+    """Yield only the final answer, not internal tool-selection output."""
+    config = {
+        "configurable": {"thread_id": conversation_id},
+        "recursion_limit": DEFAULT_RECURSION_LIMIT,
+    }
 
+    final_streamed = False
+    completed_answer = ""
+
+    # Stream final LLM tokens and also receive node updates. The node update
+    # provides a fallback for direct answers whose tool-selection call is
+    # intentionally hidden from the token stream.
     for part in chatbot.stream(
         {"messages": [HumanMessage(content=user_text)]},
         config=config,
-        stream_mode="messages",
+        stream_mode=["messages", "updates"],
         version="v2",
     ):
-        if part.get("type") != "messages":
-            continue
+        if part.get("type") == "messages":
+            message_chunk, metadata = part["data"]
 
-        message_chunk, metadata = part["data"]
-        if metadata.get("langgraph_node") != "chatbot":
-            continue
+            if metadata.get("langgraph_node") != "chatbot":
+                continue
 
-        content = message_chunk.content
+            # Only stream tokens from an explicitly tagged final-answer call.
+            tags = metadata.get("tags", [])
+            if "root_ai_final" not in tags:
+                continue
 
-        if isinstance(content, str) and content:
-            yield content
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    text = block.get("text", "")
-                    if text:
-                        yield text
+            content = message_chunk.content
+            if isinstance(content, str) and content:
+                final_streamed = True
+                yield content
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        text = block.get("text", "")
+                        if text:
+                            final_streamed = True
+                            yield text
+
+        elif part.get("type") == "updates":
+            # A direct answer may come from the tool-selection invocation.
+            # Its tokens are hidden, so capture the completed node message.
+            node_update = part.get("data", {}).get("chatbot", {})
+            if not isinstance(node_update, dict):
+                continue
+
+            messages = node_update.get("messages", [])
+            if not isinstance(messages, list):
+                messages = [messages]
+
+            for message in messages:
+                if not isinstance(message, AIMessage) or message.tool_calls:
+                    continue
+
+                content = message.content
+                if isinstance(content, str):
+                    completed_answer = content.strip()
+                elif isinstance(content, list):
+                    completed_answer = "\n".join(
+                        block.get("text", "")
+                        for block in content
+                        if isinstance(block, dict) and block.get("type") == "text"
+                    ).strip()
+
+    # Direct-answer fallback: show the completed node answer once. Do not use
+    # this when final tokens were already streamed above.
+    if not final_streamed and completed_answer:
+        yield completed_answer
 
 
 def stream_response_in_batches(user_text, conversation_id, placeholder):
@@ -539,6 +585,12 @@ with st.container(
                     response_placeholder.warning(
                         "The model returned an empty response."
                     )
+
+            except GraphRecursionError:
+                response_placeholder.warning(
+                    "The agent stopped because it reached the step safety limit "
+                    "while researching your question. Please try a more specific question."
+                )
 
             except Exception as exc:
                 response_placeholder.error(

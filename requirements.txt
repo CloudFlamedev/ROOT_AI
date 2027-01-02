@@ -1,7 +1,20 @@
+# Streamlit UI
 streamlit
+
+# LangChain and LangGraph
 langgraph
 langchain-core
 langchain-groq
+langchain-community
+langchain-tavily
+
+# Persistent LangGraph memory and PostgreSQL
 langgraph-checkpoint-postgres
 psycopg[binary,pool]
+
+# Environment variables
 python-dotenv
+
+# Wikipedia and arXiv integrations
+wikipedia
+arxiv
